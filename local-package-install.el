@@ -33,28 +33,101 @@
     "\\(?:-pkg\\|-autoloads\\|-tests?\\|-ert-tests\\)\\.el\\'"
     (file-name-nondirectory file))))
 
+(defcustom install-local-package-autodetect t
+  "When nil, always prompt for the package's main library.
+When non-nil, detect it automatically and prompt only if detection
+fails or is ambiguous."
+  :type 'boolean
+  :group 'convenience)
+
+(defun install-local-package--provided-features (file)
+  "Return statically detectable features provided by FILE.
+Read Lisp forms without evaluating them."
+  (with-temp-buffer
+    (insert-file-contents file)
+    (let (features)
+      (cl-labels
+          ((scan (form)
+             (cond
+              ((and (consp form)
+                    (eq (car form) 'provide)
+                    (consp (cadr form))
+                    (eq (caadr form) 'quote)
+                    (symbolp (cadadr form)))
+               (list (cadadr form)))
+              ((consp form)
+               (append (scan (car form))
+                       (scan (cdr form)))))))
+        (condition-case nil
+            (while t
+              (setq features
+                    (append features
+                            (scan (read (current-buffer)))))
+          (end-of-file nil)
+          (error nil)))
+      (delete-dups features))))
+
 (defun install-local-package--main-file (root files)
-  "Find or interactively select the main library."
-  (let* ((dirname
+  "Automatically identify the main library in ROOT from FILES.
+Prompt for manual selection only when detection is ambiguous,
+fails, or `install-local-package-autodetect' is nil."
+  (unless files
+    (user-error "No Emacs Lisp package files found in %s" root))
+  (let* ((directory-name
           (file-name-nondirectory (directory-file-name root)))
-         (matching
+         ;; Files that explicitly provide a feature matching the
+         ;; package directory name.
+         (feature-matches
           (cl-remove-if-not
            (lambda (file)
-             (equal (file-name-base file) dirname))
+             (member directory-name
+                     (mapcar #'symbol-name
+                             (install-local-package--provided-features
+                              file))))
            files))
-         (root-match
-          (cl-find-if
+         ;; Files whose basename matches the package directory.
+         (basename-matches
+          (cl-remove-if-not
+           (lambda (file)
+             (equal (file-name-base file) directory-name))
+           files))
+         ;; A single library directly in the package root.
+         (root-files
+          (cl-remove-if-not
            (lambda (file)
              (equal (file-name-directory file) root))
-           matching)))
-    (cond
-     (root-match root-match)
-     ((= (length matching) 1) (car matching))
-     ((= (length files) 1) (car files))
-     (t
-      (unless files
-        (user-error "No Emacs Lisp package files found"))
-      (completing-read "Select main library: " files nil t)))))
+           files))
+         ;; Apply detection priorities.
+         (detected
+          (cond
+           ((= (length feature-matches) 1)
+            (car feature-matches))
+           ((= (length basename-matches) 1)
+            (car basename-matches))
+           ((= (length root-files) 1)
+            (car root-files))
+           ((= (length files) 1)
+            (car files))))
+         (selected
+          (if (and detected
+                   install-local-package-autodetect)
+              detected
+            (completing-read
+             (if detected
+                 (format "Main library (detected %s): "
+                         (file-name-nondirectory detected))
+               "Could not identify main library; select manually: ")
+             files
+             nil
+             t
+             nil
+             nil
+             detected))))
+
+    (unless (and selected (file-readable-p selected))
+      (user-error "Invalid package entry library: %s" selected))
+    (message "Package entry library: %s" selected)
+    selected))
 
 (defun install-local-package--base (file)
   "Extract library basename from FILE."
