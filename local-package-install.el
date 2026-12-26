@@ -62,55 +62,83 @@ Read Lisp forms without evaluating them."
             (while t
               (setq features
                     (append features
-                            (scan (read (current-buffer)))))
+                            (scan (read (current-buffer))))))
           (end-of-file nil)
           (error nil)))
       (delete-dups features))))
 
 (defun install-local-package--main-file (root files)
   "Automatically identify the main library in ROOT from FILES.
-Prompt for manual selection only when detection is ambiguous,
-fails, or `install-local-package-autodetect' is nil."
+
+Detection priority:
+1. A file providing a feature matching the directory name.
+2. A file whose basename matches the directory name.
+3. The only file providing any feature.
+4. The only Lisp file directly in the package root.
+5. The only candidate Lisp file.
+
+Prompt for manual selection if detection fails, is ambiguous,
+or `install-local-package-autodetect' is nil."
   (unless files
     (user-error "No Emacs Lisp package files found in %s" root))
   (let* ((directory-name
-          (file-name-nondirectory (directory-file-name root)))
-         ;; Files that explicitly provide a feature matching the
-         ;; package directory name.
-         (feature-matches
-          (cl-remove-if-not
+          (file-name-nondirectory
+           (directory-file-name root)))
+         ;; Collect all statically detectable provided features.
+         (file-features
+          (mapcar
            (lambda (file)
-             (member directory-name
-                     (mapcar #'symbol-name
-                             (install-local-package--provided-features
-                              file))))
+             (cons file
+                   (install-local-package--provided-features file)))
            files))
-         ;; Files whose basename matches the package directory.
+         ;; Files providing a feature matching the directory name.
+         (feature-matches
+          (mapcar #'car
+                  (cl-remove-if-not
+                   (lambda (entry)
+                     (member directory-name
+                             (mapcar #'symbol-name (cdr entry))))
+                   file-features)))
+         ;; Files whose basename matches the directory name.
          (basename-matches
           (cl-remove-if-not
            (lambda (file)
              (equal (file-name-base file) directory-name))
            files))
-         ;; A single library directly in the package root.
+         ;; Files providing at least one feature.
+         (provider-files
+          (mapcar #'car
+                  (cl-remove-if-not
+                   (lambda (entry)
+                     (cdr entry))
+                   file-features)))
+         ;; Files directly inside the package root.
          (root-files
           (cl-remove-if-not
            (lambda (file)
              (equal (file-name-directory file) root))
            files))
-         ;; Apply detection priorities.
+         ;; Determine the most likely main library.
          (detected
           (cond
+           ;; Explicitly provides the package's expected feature.
            ((= (length feature-matches) 1)
             (car feature-matches))
+           ;; Conventional package-name.el filename.
            ((= (length basename-matches) 1)
             (car basename-matches))
+           ;; Only one candidate provides a feature.
+           ((= (length provider-files) 1)
+            (car provider-files))
+           ;; Only one library in the package root.
            ((= (length root-files) 1)
             (car root-files))
+           ;; Only one candidate anywhere.
            ((= (length files) 1)
             (car files))))
+         ;; Select automatically or ask the user.
          (selected
-          (if (and detected
-                   install-local-package-autodetect)
+          (if (and detected install-local-package-autodetect)
               detected
             (completing-read
              (if detected
@@ -126,7 +154,7 @@ fails, or `install-local-package-autodetect' is nil."
 
     (unless (and selected (file-readable-p selected))
       (user-error "Invalid package entry library: %s" selected))
-    (message "Package entry library: %s" selected)
+    (message "Detected package entry library: %s" selected)
     selected))
 
 (defun install-local-package--base (file)
@@ -150,7 +178,6 @@ fails, or `install-local-package-autodetect' is nil."
   "Find previously loaded features belonging to the package."
   (let ((bases (mapcar #'install-local-package--base files))
         result)
-
     ;; Find features associated with previously loaded library files.
     (dolist (entry load-history)
       (let ((file (car entry)))
@@ -164,7 +191,6 @@ fails, or `install-local-package-autodetect' is nil."
                      (eq (car record) 'provide)
                      (symbolp (cdr record)))
               (cl-pushnew (cdr record) result))))))
-
     ;; Also find matching features without a useful file association.
     (dolist (feature features)
       (when
@@ -214,7 +240,6 @@ fails, or `install-local-package-autodetect' is nil."
                   (install-local-package--inside-p
                    (symbol-file (cdr item) 'defun) root)
                 (cl-pushnew (cdr item) functions)))
-
              ;; Currently provided features.
              ((and (consp item)
                    (eq (car item) 'provide)
@@ -224,7 +249,6 @@ fails, or `install-local-package-autodetect' is nil."
                        (install-local-package--inside-p
                         (symbol-file (cdr item) 'provide) root))
                 (cl-pushnew (cdr item) provided)))
-
              ;; Variables.
              ((and (symbolp item) (boundp item))
               (when
@@ -243,11 +267,9 @@ or manually. Does not modify package-manager recipes or files."
     (read-directory-name
      "Local package directory: "
      default-directory nil t)))
-
   (let ((expanded (expand-file-name directory)))
     (unless (file-directory-p expanded)
       (user-error "Not a directory: %s" expanded))
-
     (let* ((root
             (file-name-as-directory (file-truename expanded)))
            (all-files
@@ -270,7 +292,6 @@ or manually. Does not modify package-manager recipes or files."
               (file-name-directory main)
               (cons root
                     (mapcar #'file-name-directory all-files))))))
-
       ;; Canonicalize local source directories.
       (setq source-dirs
             (delete-dups
@@ -278,7 +299,6 @@ or manually. Does not modify package-manager recipes or files."
               (lambda (dir)
                 (file-name-as-directory (file-truename dir)))
               source-dirs)))
-
       ;; Confirm which old features will be unloaded.
       (when old-features
         (unless
@@ -286,7 +306,6 @@ or manually. Does not modify package-manager recipes or files."
              (format "Unload previous package features: %s? "
                      (mapconcat #'symbol-name old-features ", ")))
           (user-error "Cancelled")))
-
       ;; Unload previous package features.
       (dolist (feature old-features)
         (when (featurep feature)
@@ -297,7 +316,6 @@ or manually. Does not modify package-manager recipes or files."
               'install-local-package
               (format "Unloading %S: %s"
                       feature (error-message-string err)))))
-
           ;; Handle custom unloaders that leave the feature provided.
           (when (featurep feature)
             (setq features (delq feature features))
@@ -306,14 +324,11 @@ or manually. Does not modify package-manager recipes or files."
              (format
               "Stale feature marker removed for %S; some old definitions may remain"
               feature)))))
-
       ;; Put local source directories before package-manager directories.
       (setq load-path
             (append source-dirs load-path))
-
       ;; Prefer source over stale compiled files.
       (setq load-prefer-newer t)
-
       ;; Verify that the local entry library wins library lookup.
       (let ((resolved
              (locate-file main-base load-path '(".el"))))
@@ -323,22 +338,18 @@ or manually. Does not modify package-manager recipes or files."
           (error
            "Library lookup failed. Expected %s, got %s"
            main-real resolved)))
-
       ;; Load the exact local source file.
       (load-file main-real)
-
       ;; Verify that the actual local file was evaluated.
       (unless (install-local-package--history-entry main-real)
         (error "Local entry file not recorded in load-history: %s"
                main-real))
-
       ;; Verify the locations of currently active definitions.
       (let* ((active
               (install-local-package--active-definitions root))
              (functions (nth 0 active))
              (provided (nth 1 active))
              (variables (nth 2 active)))
-
         (message
          (concat
           "LOCAL PACKAGE INSTALLED\n"
@@ -351,7 +362,6 @@ or manually. Does not modify package-manager recipes or files."
          (length provided)
          (length variables)
          (mapconcat #'symbol-name provided ", "))
-
         ;; Return a machine-readable verification result.
         (list
          :directory root
