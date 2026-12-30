@@ -365,7 +365,7 @@ or manually. Does not modify package-manager recipes or files."
             (file-name-as-directory
 	     (file-truename
 	      (if (file-directory-p expanded) expanded
-		(install-local-package--extract-archive expanded))))
+		(install-local-package--extract-archive expanded)))))
            (all-files
             (install-local-package--files root))
            (source-files
