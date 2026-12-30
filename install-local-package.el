@@ -2,6 +2,96 @@
 (require 'cl-lib)
 (require 'subr-x)
 
+(defun install-local-package--archive-type (archive)
+  "Identify supported archive type from ARCHIVE filename."
+  (let ((name (downcase (file-name-nondirectory archive))))
+    (cond
+     ((string-match-p "\\.zip\\'" name) 'zip)
+     ((string-match-p "\\.\\(?:tar\\.zst\\|tzst\\)\\'" name)
+      'tar-zstd)
+     ((string-match-p "\\.\\(?:tar\\.xz\\|txz\\)\\'" name)
+      'tar-xz)
+     ((string-match-p "\\.\\(?:tar\\.bz2\\|tbz2\\)\\'" name)
+      'tar-bzip2)
+     ((string-match-p "\\.\\(?:tar\\.gz\\|tgz\\)\\'" name)
+      'tar-gzip)
+     ((string-match-p "\\.tar\\'" name) 'tar))))
+
+(defun install-local-package--extract-archive (archive)
+  "Extract supported ARCHIVE into a unique directory under /tmp.
+Return the extracted directory."
+  (let* ((archive (expand-file-name archive))
+         (type (install-local-package--archive-type archive))
+         (destination
+          (make-temp-file "/tmp/install-local-package-" t))
+         (output (generate-new-buffer " *package-extract*"))
+         (commands
+          (pcase type
+            ('zip
+             `(("unzip" "-q" "-o" ,archive "-d" ,destination)
+               ("bsdtar" "-xf" ,archive "-C" ,destination)
+               ("7zz" "x" "-y" ,(concat "-o" destination) ,archive)
+               ("7z" "x" "-y" ,(concat "-o" destination) ,archive)
+               ("unar" "-f" "-o" ,destination ,archive)))
+            ('tar-zstd
+             `(("tar" "-xf" ,archive "-C" ,destination)
+               ("bsdtar" "-xf" ,archive "-C" ,destination)
+               ("7zz" "x" "-y" ,(concat "-o" destination) ,archive)
+               ("7z" "x" "-y" ,(concat "-o" destination) ,archive)))
+            ((or 'tar 'tar-gzip 'tar-bzip2 'tar-xz)
+             `(("tar" "-xf" ,archive "-C" ,destination)
+               ("bsdtar" "-xf" ,archive "-C" ,destination)
+               ("7zz" "x" "-y" ,(concat "-o" destination) ,archive)
+               ("7z" "x" "-y" ,(concat "-o" destination) ,archive)
+               ("unar" "-f" "-o" ,destination ,archive)))))
+         success)
+    (unless (file-regular-p archive)
+      (user-error "Archive does not exist: %s" archive))
+    (unless type
+      (user-error "Unsupported archive format: %s" archive))
+    (unwind-protect
+        (progn
+          (dolist (command commands)
+            (unless success
+              (when-let ((program (executable-find (car command))))
+                ;; Discard partial extraction from previous attempts.
+                (when (file-directory-p destination)
+                  (delete-directory destination t))
+                (make-directory destination t)
+                (with-current-buffer output
+                  (erase-buffer))
+
+                (let ((status
+                       (condition-case err
+                           (apply #'call-process
+                                  program nil output nil
+                                  (cdr command))
+                         (error
+                          (message "Extraction with %s failed: %s"
+                                   program
+                                   (error-message-string err))
+                          nil))))
+
+                  (when (and (integerp status) (= status 0))
+                    (setq success program))))))
+          (unless success
+            (user-error
+             "No available extractor successfully handled %s (type: %s). Tried: %s"
+             archive type
+             (mapconcat #'car commands ", ")))
+
+          (message "Extracted %s using %s into %s"
+                   (file-name-nondirectory archive)
+                   success destination)
+
+          destination)
+      ;; Keep successful extraction for subsequent lazy library loads.
+      (unless success
+        (when (file-directory-p destination)
+          (delete-directory destination t)))
+      (when (buffer-live-p output)
+        (kill-buffer output)))))
+
 (defun install-local-package--files (root)
   "Find Emacs Lisp files recursively under ROOT."
   (let ((seen (make-hash-table :test #'equal))
@@ -264,14 +354,18 @@ Works with packages previously loaded by straight.el, package.el,
 or manually. Does not modify package-manager recipes or files."
   (interactive
    (list
-    (read-directory-name
-     "Local package directory: "
+    (read-file-name
+     "Local package directory or archive: "
      default-directory nil t)))
   (let ((expanded (expand-file-name directory)))
-    (unless (file-directory-p expanded)
-      (user-error "Not a directory: %s" expanded))
+    (unless (or (file-directory-p expanded)
+		(file-regular-p expanded))
+      (user-error "Not a directory or archive: %s" expanded))
     (let* ((root
-            (file-name-as-directory (file-truename expanded)))
+            (file-name-as-directory
+	     (file-truename
+	      (if (file-directory-p expanded) expanded
+		(install-local-package--extract-archive expanded)))))
            (all-files
             (install-local-package--files root))
            (source-files
